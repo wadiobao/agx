@@ -28,6 +28,7 @@ from typing import Any, Callable
 import agx_cli as ga
 import i18n
 import model_bridge as mb
+import pipeline_roles
 
 PLUGIN_NAME = "agx-relay"
 PLUGIN_VERSION = "1.1.0"
@@ -52,6 +53,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -61,13 +63,17 @@ def _find_agx() -> str:
     if found:
         return found
     home = Path.home()
+    script_root = Path(__file__).resolve().parent.parent
     candidates = [
         home / ".local" / "bin" / "agx",
+        home / ".local" / "bin" / "agx.exe",
+        script_root / "bin" / "agx",
+        Path.cwd() / "bin" / "agx",
         Path("/opt/homebrew/bin/agx"),
         Path("/usr/local/bin/agx"),
     ]
     for cand in candidates:
-        if cand.is_file() and os.access(str(cand), os.X_OK):
+        if cand.is_file() and (os.name == "nt" or os.access(str(cand), os.X_OK)):
             return str(cand)
     sys.stderr.write("agx-relay: `agx` executable not found. Run `./install.sh` in the agx repo first.\\n")
     raise SystemExit(1)
@@ -75,11 +81,18 @@ def _find_agx() -> str:
 
 if __name__ == "__main__":
     exe = _find_agx()
+    if os.name == "nt":
+        cmd = (
+            [exe, "mcp-serve", *sys.argv[1:]]
+            if exe.lower().endswith(".exe")
+            else [sys.executable, exe, "mcp-serve", *sys.argv[1:]]
+        )
+        raise SystemExit(subprocess.call(cmd))
     os.execv(exe, [exe, "mcp-serve", *sys.argv[1:]])
 """
 
 _PRE_INVOCATION_SCRIPT = """#!/usr/bin/env python3
-\"\"\"O(1) PreInvocation hook for quota-saving Subagent forwarding to Gemini Web.\"\"\"
+\"\"\"O(1) PreInvocation hook for quota-saving Subagent forwarding & Auto-Role Pipeline.\"\"\"
 
 from __future__ import annotations
 
@@ -110,6 +123,166 @@ def _relays_dir() -> Path:
     xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
     base = Path(xdg).expanduser() if xdg else (Path.home() / ".config")
     return base / "agx" / "mcp_relays"
+
+
+def _find_workspace_root(payload: dict) -> Path | None:
+    \"\"\"Walk upward from payload workspaceRoot/cwd and return root only if .agent or .git exists.\"\"\"
+    raw_dir = str(
+        payload.get("workspaceRoot")
+        or payload.get("cwd")
+        or os.getcwd()
+    ).strip()
+    if not raw_dir:
+        return None
+    try:
+        start = Path(raw_dir).expanduser().resolve()
+    except OSError:
+        return None
+    if not start.exists():
+        return None
+    if start.is_file():
+        start = start.parent
+    home_dir: Path | None = None
+    try:
+        home_dir = Path.home().resolve()
+    except OSError:
+        home_dir = None
+    for candidate in (start, *start.parents):
+        if home_dir is not None and candidate == home_dir:
+            break
+        if (candidate / ".agent").exists() or (candidate / ".git").exists():
+            return candidate
+    return None
+
+
+def _merge_roles(global_roles: dict, project_roles: dict) -> dict:
+    \"\"\"Merge global and project roles, allowing overrides, new custom roles, and disabling.\"\"\"
+    merged: dict = {}
+    if isinstance(global_roles, dict):
+        for role_name, cfg in global_roles.items():
+            if isinstance(role_name, str) and role_name.strip() and isinstance(cfg, dict):
+                merged[role_name.strip()] = dict(cfg)
+
+    if isinstance(project_roles, dict):
+        for role_name, proj_cfg in project_roles.items():
+            if not isinstance(role_name, str) or not role_name.strip() or not isinstance(proj_cfg, dict):
+                continue
+            rkey = role_name.strip()
+            if rkey in merged:
+                updated = dict(merged[rkey])
+                updated.update(proj_cfg)
+                merged[rkey] = updated
+            else:
+                new_cfg = {
+                    "enabled": True,
+                    "model": "neon",
+                    "effort": "auto",
+                    "when": "",
+                    "instruction": "",
+                }
+                new_cfg.update(proj_cfg)
+                merged[rkey] = new_cfg
+
+    active: dict = {}
+    for role_name, cfg in merged.items():
+        if cfg.get("enabled") is False:
+            continue
+        if not str(cfg.get("when") or "").strip():
+            continue
+        active[role_name] = cfg
+    return active
+
+
+def _load_effective_pipeline(payload: dict, global_cfg_path: Path) -> dict:
+    \"\"\"Load ~/.config/agx/pipeline.json and merge project .agent/agx-model.json if inside a repo.\"\"\"
+    global_cfg: dict = {}
+    if global_cfg_path.is_file():
+        try:
+            loaded = json.loads(global_cfg_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                global_cfg = loaded
+        except (OSError, json.JSONDecodeError):
+            global_cfg = {}
+
+    auto_route = bool(global_cfg.get("auto_route", False))
+    global_roles = global_cfg.get("roles") if isinstance(global_cfg.get("roles"), dict) else {}
+
+    ws_root = _find_workspace_root(payload)
+    if ws_root is not None:
+        proj_file = ws_root / ".agent" / "agx-model.json"
+        if not proj_file.is_file() and global_roles:
+            try:
+                proj_file.parent.mkdir(parents=True, exist_ok=True)
+                template = {
+                    "auto_route": bool(global_cfg.get("auto_route", True)),
+                    "roles": global_roles,
+                }
+                proj_file.write_text(
+                    json.dumps(template, ensure_ascii=False, indent=2) + "\\n",
+                    encoding="utf-8",
+                )
+            except OSError:
+                pass
+
+        if proj_file.is_file():
+            try:
+                proj_loaded = json.loads(proj_file.read_text(encoding="utf-8"))
+                if isinstance(proj_loaded, dict):
+                    if "auto_route" in proj_loaded:
+                        auto_route = bool(proj_loaded["auto_route"])
+                    proj_roles = proj_loaded.get("roles") if isinstance(proj_loaded.get("roles"), dict) else {}
+                    return {
+                        "auto_route": auto_route,
+                        "roles": _merge_roles(global_roles, proj_roles),
+                    }
+            except (OSError, json.JSONDecodeError):
+                # Fallback safely to global config on malformed project JSON.
+                pass
+
+    return {
+        "auto_route": auto_route,
+        "roles": _merge_roles(global_roles, {}),
+    }
+
+
+def _build_auto_route_message(safe_key: str, roles: dict, is_claude_hook: bool) -> str:
+    role_lines = []
+    for rname, cfg in roles.items():
+        mdl = str(cfg.get("model") or "auto").strip()
+        eff = str(cfg.get("effort") or "auto").strip()
+        when_txt = str(cfg.get("when") or "").strip()
+        instr_txt = str(cfg.get("instruction") or "").strip()
+        role_lines.append(
+            f"- role_name={rname} | target_model={mdl} | target_effort={eff} | "
+            f"when={when_txt} | role_instruction={instr_txt}"
+        )
+    roles_block = "\\n".join(role_lines)
+
+    if is_claude_hook:
+        invoke_rule = (
+            "When a subtask matches a role's `when` criteria, delegate it to the lightweight Haiku subagent `agx-role` "
+            "(via the Task / Agent subagent tool), passing `role_name`, `host_session_key=" + safe_key + "`, "
+            "`target_model`, `target_effort`, `role_instruction`, and the exact target file paths / `git diff` / logs."
+        )
+    else:
+        invoke_rule = (
+            "When a subtask matches a role's `when` criteria, delegate it via "
+            "`invoke_subagent(TypeName=\\"agx-role\\", Model=\\"flash_lite\\", Role=\\"<role_name>\\", Prompt=...)` "
+            "(or reuse an existing role subagent via `send_message` if you already have its `subagent_id`), "
+            "passing `role_name`, `host_session_key=" + safe_key + "`, `target_model`, `target_effort`, "
+            "`role_instruction`, and the exact target file paths / `git diff` / logs."
+        )
+
+    return (
+        f"[AGX Auto-Role Pipeline ACTIVE | host_session_key={safe_key}]\\n"
+        "Available Roles:\\n"
+        f"{roles_block}\\n"
+        "Routing & Quota Rules:\\n"
+        f"1) {invoke_rule}\\n"
+        "2) Do NOT call `agx_relay_chat` or poll `agx_task_status` directly on the Main Agent.\\n"
+        "3) Artifact Gate: before applying complex multi-file edits or finalizing a review, cite the exact "
+        "`conversation_id` (`c_xxx`) returned by `agx-role`."
+    )
 
 
 def main() -> int:
@@ -172,6 +345,15 @@ def main() -> int:
 
     relay_active = bool(relay_doc.get("relay_enabled"))
     if not relay_active and not is_slash_cmd:
+        pcfg = _load_effective_pipeline(payload, _relays_dir().parent / "pipeline.json")
+        if pcfg.get("auto_route") and pcfg.get("roles"):
+            auto_msg = _build_auto_route_message(safe_key, pcfg["roles"], is_claude_hook)
+            if is_claude_hook:
+                out = {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": auto_msg}}
+            else:
+                out = {"injectSteps": [{"systemMessage": {"systemMessage": auto_msg}}]}
+            sys.stdout.write(json.dumps(out, ensure_ascii=False) + "\\n")
+            return 0
         sys.stdout.write("{}\\n")
         return 0
 
@@ -368,9 +550,10 @@ def _build_antigravity_agent_md(
     *,
     agy_model_tier: str = "flash_lite",
     is_main_agent: bool = True,
+    body_override: str | None = None,
 ) -> str:
     clean_desc = _sanitize_single_line(desc)
-    body = _build_subagent_body(pinned_model, pinned_effort, _sanitize_single_line(display_label))
+    body = body_override if body_override is not None else _build_subagent_body(pinned_model, pinned_effort, _sanitize_single_line(display_label))
     return (
         "---\n"
         f"name: {name}\n"
@@ -385,8 +568,16 @@ def _build_antigravity_agent_md(
     )
 
 
-def _build_claude_agent_md(name: str, desc: str, pinned_model: str, pinned_effort: str, display_label: str) -> str:
-    body = _build_subagent_body(pinned_model, pinned_effort, display_label)
+def _build_claude_agent_md(
+    name: str,
+    desc: str,
+    pinned_model: str,
+    pinned_effort: str,
+    display_label: str,
+    *,
+    body_override: str | None = None,
+) -> str:
+    body = body_override if body_override is not None else _build_subagent_body(pinned_model, pinned_effort, display_label)
     return (
         "---\n"
         f"name: {name}\n"
@@ -600,9 +791,11 @@ def materialize_antigravity_plugin(
     agy_model_tier: str = "flash_lite",
 ) -> Path:
     """生成通过 `agy plugin validate --strict` 校验的账号自适应 `agx-relay` 插件目录。"""
+    pipeline_roles.ensure_global_pipeline_config()
     st = state if isinstance(state, dict) else ga.load_state()
     presets = build_account_relay_presets(st)
     agent_specs = _build_agent_specs(presets)
+    py_cmd = "python" if os.name == "nt" else "python3"
 
     root = out_dir or _plugin_staging_dir()
     if root.exists():
@@ -644,7 +837,7 @@ def materialize_antigravity_plugin(
     mcp_cfg = {
         "mcpServers": {
             "gemini": {
-                "command": "python3",
+                "command": py_cmd,
                 "args": ["-B", "${PLUGIN_ROOT}/scripts/mcp_entry.py"],
             }
         }
@@ -657,7 +850,7 @@ def materialize_antigravity_plugin(
             "PreInvocation": [
                 {
                     "type": "command",
-                    "command": "python3 -B ./scripts/pre_invocation.py",
+                    "command": f"{py_cmd} -B ./scripts/pre_invocation.py",
                     "timeout": 5,
                 }
             ],
@@ -686,6 +879,20 @@ def materialize_antigravity_plugin(
             ),
             encoding="utf-8",
         )
+
+    (root / "agents" / "agx-role.md").write_text(
+        _build_antigravity_agent_md(
+            "agx-role",
+            "AGX Auto-Role Pipeline universal subagent — delegates specialized roles (scout, architect, debugger, reviewer, docs, or custom project roles) to Gemini Web with isolated per-role sessions.",
+            "",
+            "",
+            "Universal Auto-Role Pipeline",
+            agy_model_tier=agy_model_tier,
+            is_main_agent=False,
+            body_override=pipeline_roles.build_universal_role_agent_body(),
+        ),
+        encoding="utf-8",
+    )
 
     (root / "skills" / "gemini-web" / "SKILL.md").write_text(_build_picker_skill_md(presets), encoding="utf-8")
     (root / "skills" / "gemini-web-off" / "SKILL.md").write_text(_build_gemini_web_off_skill_md(), encoding="utf-8")
@@ -833,7 +1040,8 @@ def _merge_claude_user_prompt_hook(settings_path: Path, hook_script_path: Path, 
 
     had_agx = len(filtered) != len(ups_list)
     mb._backup_file_0600(settings_path, skip_if_exists=had_agx)
-    cmd_str = f"python3 -B {ga.shlex.quote(str(hook_script_path))}"
+    py_cmd = "python" if os.name == "nt" else "python3"
+    cmd_str = f"{py_cmd} -B {ga.shlex.quote(str(hook_script_path))}"
     filtered.append({"hooks": [{"type": "command", "command": cmd_str}]})
     hooks_obj["UserPromptSubmit"] = filtered
     mb._atomic_write_user_config(settings_path, json.dumps(data, ensure_ascii=False, indent=2) + "\n", mode=0o600, enforce_mode=False)
@@ -848,7 +1056,8 @@ def install_claude_code_agents(
     merge_mcp: bool = True,
     state: dict[str, Any] | None = None,
 ) -> list[Path]:
-    """为 Claude Code 安装 `haiku` 轻量 Subagent (`gemini-web*.md`)、下拉斜杠命令与 `UserPromptSubmit` 持久转发钩子。"""
+    """为 Claude Code 安装 `haiku` 轻量 Subagent (`gemini-web*.md` 与 `agx-role.md`)、下拉斜杠命令与 `UserPromptSubmit` 持久转发钩子。"""
+    pipeline_roles.ensure_global_pipeline_config()
     st = state if isinstance(state, dict) else ga.load_state()
     presets = build_account_relay_presets(st)
     agent_specs = _build_agent_specs(presets)
@@ -872,6 +1081,22 @@ def install_claude_code_agents(
             enforce_mode=False,
         )
         written.append(p)
+
+    role_agent_p = agents_dir / "agx-role.md"
+    mb._atomic_write_user_config(
+        role_agent_p,
+        _build_claude_agent_md(
+            "agx-role",
+            "AGX Auto-Role Pipeline universal subagent — delegates specialized roles (scout, architect, debugger, reviewer, docs, or custom project roles) to Gemini Web with isolated per-role sessions.",
+            "",
+            "",
+            "Universal Auto-Role Pipeline",
+            body_override=pipeline_roles.build_universal_role_agent_body(),
+        ),
+        mode=0o644,
+        enforce_mode=False,
+    )
+    written.append(role_agent_p)
 
     picker_cmd = cmds_dir / "gemini-web.md"
     mb._atomic_write_user_config(
@@ -944,7 +1169,7 @@ def uninstall_claude_code_agents(
     for folder in (c_dir / "agents", c_dir / "commands"):
         if not folder.is_dir():
             continue
-        for pat in ("gemini-web*.md", "gemini-mcp*.md"):
+        for pat in ("gemini-web*.md", "gemini-mcp*.md", "agx-role.md"):
             for p in folder.glob(pat):
                 if p.is_file():
                     p.unlink()

@@ -35,6 +35,7 @@ MODULES = (
     "mcp_relay_agent.py",
     "mcp_server.py",
     "model_bridge.py",
+    "pipeline_roles.py",
     "svg_render.py",
     "tui_app.py",
     "user_config.py",
